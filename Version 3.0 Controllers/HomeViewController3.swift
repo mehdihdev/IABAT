@@ -28,7 +28,6 @@ class HomeViewController3: UIViewController, UICollectionViewDataSource, UIColle
     var selectedEvents: String?
     var selectedEventstime: String?
     var selectedEventsdescription: String!
-    var dayComponent    = DateComponents()
 
     
     override func viewDidLoad() {
@@ -36,18 +35,21 @@ class HomeViewController3: UIViewController, UICollectionViewDataSource, UIColle
         joinGoogleMeet.layer.cornerRadius = 15
         dateFormatterGet.dateFormat = "yyyy-MM-dd HH:mm:ss"
         dateFormatterPrint.dateFormat = "MMM dd, yyyy, hh:mm a"
-        let NewFormat = DateFormatter()
-        let newhijri = Calendar.init(identifier: Calendar.Identifier.islamicCivil)
-        NewFormat.locale = Locale.init(identifier: "en")
-        NewFormat.calendar = newhijri
-        NewFormat.dateFormat = "LLLL dd, YYYY"
-        
-        dayComponent.day = -1 // For removing one day (yesterday): -1
-        let theCalendar = newhijri
-        let nextDate = theCalendar.date(byAdding: dayComponent, to: Date())
-        hijridate.text = "\(NewFormat.string(from: nextDate!))"
+        updateHijriDate()
+        // Re-check the date (and the online adjustment) every time the app comes back
+        // to the foreground, so a phone that keeps the app open overnight never shows yesterday.
+        NotificationCenter.default.addObserver(self, selector: #selector(updateHijriDate), name: UIApplication.willEnterForegroundNotification, object: nil)
         loadData()
         getLocation()
+    }
+
+    /// Shows today's Hijri date straight away using the last known adjustment,
+    /// then refreshes it if iabat.org publishes a different adjustment.
+    @objc func updateHijriDate() {
+        hijridate.text = HijriDate.string(offset: HijriDate.currentOffset)
+        HijriDate.refreshOffset { [weak self] offset in
+            self?.hijridate.text = HijriDate.string(offset: offset)
+        }
     }
     
     func getLocation() {
@@ -311,5 +313,83 @@ extension UICollectionView {
 
     func restore() {
         self.backgroundView = nil
+    }
+}
+
+// MARK: - Hijri date
+
+/// The Hijri date shown on the home screen.
+///
+/// Islamic months begin with the sighting of the new moon, so no calculated calendar
+/// matches the masjid's announced date every month. This used to be a hard-coded
+/// "minus one day", which went wrong as soon as a month started on a different day.
+///
+/// The date is now the standard calculated (islamic-civil) calendar plus a day
+/// adjustment that IABAT controls online, in https://www.iabat.org/hijri-offset.json:
+///
+///     { "offset": 0 }
+///
+/// When a new month is announced and the app is a day off, change the number
+/// (-1 shows one day earlier, +1 one day later). Every phone picks it up the next
+/// time the app opens; no App Store update is needed. If the file can't be reached,
+/// the app keeps the last value it downloaded, or `defaultOffset` the first time.
+enum HijriDate {
+    /// Adjustment used before the app has ever downloaded the online value.
+    static let defaultOffset = 0
+    static let offsetURL = URL(string: "https://www.iabat.org/hijri-offset.json")!
+    /// Larger adjustments are ignored as typos: a sighting never moves the date by more than this.
+    static let allowedOffsets = -2...2
+    static let savedOffsetKey = "hijriDayOffset"
+
+    /// Formats `date` as e.g. "Rajab 03, 1448", shifted by `offset` days.
+    static func string(for date: Date = Date(), offset: Int, timeZone: TimeZone = .current) -> String {
+        var gregorian = Calendar(identifier: .gregorian)
+        gregorian.timeZone = timeZone
+        let shifted = gregorian.date(byAdding: .day, value: offset, to: date) ?? date
+
+        var hijri = Calendar(identifier: .islamicCivil)
+        hijri.timeZone = timeZone
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = hijri
+        formatter.timeZone = timeZone
+        // "yyyy" is the calendar year. The old "YYYY" is the week-based year, which shows
+        // the wrong year for a few days around the new year.
+        formatter.dateFormat = "LLLL dd, yyyy"
+        return formatter.string(from: shifted)
+    }
+
+    /// The last adjustment downloaded from iabat.org, or `defaultOffset`.
+    static var currentOffset: Int {
+        guard let saved = UserDefaults.standard.object(forKey: savedOffsetKey) as? Int,
+              allowedOffsets.contains(saved) else { return defaultOffset }
+        return saved
+    }
+
+    /// Reads the adjustment from `data`, the body of hijri-offset.json. Returns nil for
+    /// anything unexpected, such as an HTML error page or an out-of-range number.
+    static func parseOffset(_ data: Data) -> Int? {
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let number = json["offset"] as? NSNumber else { return nil }
+        let value = number.doubleValue
+        guard value == value.rounded(), allowedOffsets.contains(Int(value)) else { return nil }
+        return Int(value)
+    }
+
+    /// Downloads the adjustment, saves it, and calls `completion` on the main queue
+    /// only if it differs from the one already in use.
+    static func refreshOffset(completion: @escaping (Int) -> Void) {
+        var request = URLRequest(url: offsetURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+        request.httpMethod = "GET"
+        URLSession.shared.dataTask(with: request) { data, response, _ in
+            guard (response as? HTTPURLResponse)?.statusCode == 200,
+                  let data = data,
+                  let offset = parseOffset(data) else { return }
+            let previous = currentOffset
+            UserDefaults.standard.set(offset, forKey: savedOffsetKey)
+            if offset != previous {
+                DispatchQueue.main.async { completion(offset) }
+            }
+        }.resume()
     }
 }
