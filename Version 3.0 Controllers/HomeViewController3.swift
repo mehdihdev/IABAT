@@ -43,30 +43,12 @@ class HomeViewController3: UIViewController, UICollectionViewDataSource, UIColle
         getLocation()
     }
 
-    /// Where Maghrib is calculated for the Hijri date: the masjid until the phone's location is known.
-    var hijriCoordinates = HijriDate.masjidCoordinates
-    /// Fires at the next Maghrib so the date changes while the app is open.
-    var hijriMaghribTimer: Timer?
-
     /// Shows today's Hijri date straight away using the last known adjustment,
     /// then refreshes it if iabat.org publishes a different adjustment.
     @objc func updateHijriDate() {
-        showHijriDate(offset: HijriDate.currentOffset)
+        hijridate.text = HijriDate.string(offset: HijriDate.currentOffset)
         HijriDate.refreshOffset { [weak self] offset in
-            self?.showHijriDate(offset: offset)
-        }
-    }
-
-    /// The Islamic day begins at Maghrib, so after Maghrib this shows the next Hijri date.
-    func showHijriDate(offset: Int) {
-        let now = Date()
-        hijridate.text = HijriDate.string(for: now, offset: offset, coordinates: hijriCoordinates)
-        hijriMaghribTimer?.invalidate()
-        hijriMaghribTimer = nil
-        if let nextMaghrib = HijriDate.nextMaghrib(after: now, at: hijriCoordinates) {
-            hijriMaghribTimer = Timer.scheduledTimer(withTimeInterval: nextMaghrib.timeIntervalSince(now) + 1, repeats: false) { [weak self] _ in
-                self?.showHijriDate(offset: HijriDate.currentOffset)
-            }
+            self?.hijridate.text = HijriDate.string(offset: offset)
         }
     }
     
@@ -118,13 +100,12 @@ class HomeViewController3: UIViewController, UICollectionViewDataSource, UIColle
            let coordinates = Coordinates(latitude: locValue.latitude, longitude: locValue.longitude)
            //var params = CalculationMethod.moonsightingCommittee.params
           // params.madhab = .hanafi
-        let params = iabatPrayerParameters()
-        // Maghrib for the Hijri date now uses the phone's location too.
-        let movedFar = abs(coordinates.latitude - hijriCoordinates.latitude) > 0.05 || abs(coordinates.longitude - hijriCoordinates.longitude) > 0.05
-        if movedFar {
-            hijriCoordinates = coordinates
-            showHijriDate(offset: HijriDate.currentOffset)
-        }
+        var params = CalculationMethod.tehran.params
+        //params.madhab = .hanafi
+        params.adjustments.fajr = 10
+        params.adjustments.asr = -1
+        params.adjustments.maghrib = -3
+        params.adjustments.isha = 6
            if let prayers = PrayerTimes(coordinates: coordinates, date: date, calculationParameters: params) {
                let current = prayers.currentPrayer()
                 print(current)
@@ -359,26 +340,12 @@ enum HijriDate {
     /// Larger adjustments are ignored as typos: a sighting never moves the date by more than this.
     static let allowedOffsets = -2...2
     static let savedOffsetKey = "hijriDayOffset"
-    /// IABAT masjid, Durham NC. Maghrib is calculated here until the phone's location is known.
-    static let masjidCoordinates = Coordinates(latitude: 35.939480, longitude: -78.841590)
 
-    /// The Hijri date at `date` for someone at `coordinates`. The Islamic day begins at
-    /// Maghrib, so from Maghrib until midnight this is already the next day's Hijri date.
-    static func string(for date: Date = Date(), offset: Int, coordinates: Coordinates, timeZone: TimeZone = .current) -> String {
-        return string(for: date, offset: offset, maghrib: maghrib(on: date, at: coordinates, timeZone: timeZone), timeZone: timeZone)
-    }
-
-    /// Formats `date` as e.g. "Rajab 03, 1448", shifted by `offset` days, and moved on
-    /// to the next day once `maghrib` (that day's Maghrib) has passed. With no Maghrib
-    /// time (it can't be calculated in some far-north places) the date changes at midnight.
-    static func string(for date: Date, offset: Int, maghrib: Date?, timeZone: TimeZone = .current) -> String {
+    /// Formats `date` as e.g. "Rajab 03, 1448", shifted by `offset` days.
+    static func string(for date: Date = Date(), offset: Int, timeZone: TimeZone = .current) -> String {
         var gregorian = Calendar(identifier: .gregorian)
         gregorian.timeZone = timeZone
-        var days = offset
-        if let maghrib = maghrib, date >= maghrib {
-            days += 1
-        }
-        let shifted = gregorian.date(byAdding: .day, value: days, to: date) ?? date
+        let shifted = gregorian.date(byAdding: .day, value: offset, to: date) ?? date
 
         var hijri = Calendar(identifier: .islamicCivil)
         hijri.timeZone = timeZone
@@ -390,26 +357,6 @@ enum HijriDate {
         // the wrong year for a few days around the new year.
         formatter.dateFormat = "LLLL dd, yyyy"
         return formatter.string(from: shifted)
-    }
-
-    /// Maghrib on the local calendar day of `date`, calculated exactly like the
-    /// Maghrib shown in the app's prayer times.
-    static func maghrib(on date: Date, at coordinates: Coordinates, timeZone: TimeZone = .current) -> Date? {
-        var gregorian = Calendar(identifier: .gregorian)
-        gregorian.timeZone = timeZone
-        let day = gregorian.dateComponents([.year, .month, .day], from: date)
-        return PrayerTimes(coordinates: coordinates, date: day, calculationParameters: iabatPrayerParameters())?.maghrib
-    }
-
-    /// The first Maghrib after `date`: today's if it hasn't happened yet, otherwise tomorrow's.
-    static func nextMaghrib(after date: Date, at coordinates: Coordinates, timeZone: TimeZone = .current) -> Date? {
-        if let today = maghrib(on: date, at: coordinates, timeZone: timeZone), today > date {
-            return today
-        }
-        var gregorian = Calendar(identifier: .gregorian)
-        gregorian.timeZone = timeZone
-        guard let tomorrow = gregorian.date(byAdding: .day, value: 1, to: date) else { return nil }
-        return maghrib(on: tomorrow, at: coordinates, timeZone: timeZone)
     }
 
     /// The last adjustment downloaded from iabat.org, or `defaultOffset`.
@@ -445,16 +392,4 @@ enum HijriDate {
             }
         }.resume()
     }
-}
-
-/// IABAT's prayer time settings, shared by the prayer times and the Hijri date so
-/// the date changes at exactly the Maghrib time the app shows.
-func iabatPrayerParameters() -> CalculationParameters {
-    var params = CalculationMethod.tehran.params
-    //params.madhab = .hanafi
-    params.adjustments.fajr = 10
-    params.adjustments.asr = -1
-    params.adjustments.maghrib = -3
-    params.adjustments.isha = 6
-    return params
 }
